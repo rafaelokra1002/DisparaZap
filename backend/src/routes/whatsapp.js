@@ -42,7 +42,7 @@ router.get('/groups', async (req, res) => {
 // Iniciar sessão WhatsApp global do admin
 router.post('/start', async (req, res) => {
   try {
-    whatsappService.initialize(req.userId, req.user?.dedicatedWhatsApp)
+    whatsappService.initialize(req.userId, req.user?.dedicatedWhatsApp, { manual: true })
       .catch((error) => {
         console.error('Erro assíncrono ao iniciar WhatsApp:', error);
       });

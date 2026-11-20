@@ -13,6 +13,13 @@ const WA_RETRY_DELAY_MS = Number.parseInt(process.env.WA_RETRY_DELAY_MS || '5000
 const WA_RECOVERY_TIMEOUT_MS = Number.parseInt(process.env.WA_RECOVERY_TIMEOUT_MS || '30000', 10);
 const WA_AUTO_RECONNECT_DELAY_MS = Number.parseInt(process.env.WA_AUTO_RECONNECT_DELAY_MS || '5000', 10);
 const WA_INITIALIZE_TIMEOUT_MS = Number.parseInt(process.env.WA_INITIALIZE_TIMEOUT_MS || '90000', 10);
+// Reciclagem preventiva: o WhatsApp Web vaza memória com a aba aberta por horas
+// (chegou a 2+ GB em ~7h). Reinicia o Chrome da sessão conectada após este tempo,
+// só quando ela está ociosa. A autenticação (LocalAuth) é mantida: não pede QR.
+const WA_RECYCLE_AFTER_MS = Number.parseFloat(process.env.WA_RECYCLE_AFTER_HOURS || '4') * 60 * 60 * 1000;
+const WA_RECYCLE_IDLE_MS = Number.parseInt(process.env.WA_RECYCLE_IDLE_MS || '180000', 10);
+const WA_RECYCLE_CHECK_MS = 10 * 60 * 1000;
+const AUTH_REQUIRED_MESSAGE = 'WhatsApp exige nova autenticação por QR Code';
 const execFileAsync = promisify(execFile);
 const DEFAULT_WINDOWS_CHROME_PATH = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
 
@@ -60,6 +67,11 @@ function createSessionState() {
     recoveryPromise: null,
     reconnectTimer: null,
     manualDisconnect: false,
+    // true quando a sessão perdeu a autenticação (QR não lido, aparelho
+    // desconectado). Nada reabre o Chrome sozinho até o usuário clicar em conectar.
+    authRequired: false,
+    lastActivityAt: 0,
+    recycling: false,
   };
 }
 
@@ -129,6 +141,17 @@ function clearReconnectTimer(session) {
 
 function clearConnectingState(session) {
   session.connectingStartedAt = null;
+}
+
+function markActivity(sessionId) {
+  getSession(sessionId).lastActivityAt = Date.now();
+}
+
+function markAuthRequired(session, sessionLabel, why) {
+  if (!session.authRequired) {
+    console.warn(`🔒 [${sessionLabel}] ${why}. Reconexão automática pausada até um novo QR Code ser lido no painel.`);
+  }
+  session.authRequired = true;
 }
 
 function delay(ms) {
@@ -282,8 +305,8 @@ async function waitForConnection(sessionId, timeoutMs = WA_RECOVERY_TIMEOUT_MS) 
       return session.client;
     }
 
-    if (isQrAuthenticationPending(session)) {
-      throw new Error('WhatsApp exige nova autenticação por QR Code');
+    if (isQrAuthenticationPending(session) || session.authRequired) {
+      throw new Error(AUTH_REQUIRED_MESSAGE);
     }
 
     if (session.status === 'disconnected' && !session.recoveryPromise) {
@@ -370,7 +393,7 @@ function scheduleSessionRecovery(sessionId, reason) {
   const session = getSession(sessionId);
   const sessionLabel = getSessionLabel(sessionId);
 
-  if (session.manualDisconnect || session.recoveryPromise || session.reconnectTimer) {
+  if (session.manualDisconnect || session.authRequired || session.recoveryPromise || session.reconnectTimer) {
     return;
   }
 
@@ -520,6 +543,7 @@ const whatsappService = {
   // (sessão global). Não força reconexão: se estiver offline, falha.
   async sendToPhoneFromGlobal(phoneDigits, text) {
     const session = getSession(GLOBAL_SESSION_ID);
+    markActivity(GLOBAL_SESSION_ID);
     if (!session.client || session.status !== 'connected') {
       throw new Error('WhatsApp do sistema desconectado');
     }
@@ -543,13 +567,24 @@ const whatsappService = {
     return runWithRetry(`Mensagem direta para ${phoneDigits}`, async () => client.sendMessage(chatId, text));
   },
 
-  async initialize(userId, dedicatedWhatsApp) {
+  /**
+   * @param {{ manual?: boolean }} [options] manual = pedido do usuário no painel
+   *   (botão conectar). Só ele reabre uma sessão que exige novo QR Code.
+   */
+  async initialize(userId, dedicatedWhatsApp, options = {}) {
     const sessionId = await resolveSessionId(userId, dedicatedWhatsApp);
     const session = getSession(sessionId);
     const sessionLabel = getSessionLabel(sessionId);
 
     if (session.client && session.status === 'connected') {
       return session.client;
+    }
+
+    if (session.authRequired && !options.manual) {
+      throw new Error(AUTH_REQUIRED_MESSAGE);
+    }
+    if (options.manual) {
+      session.authRequired = false;
     }
 
     if (session.status === 'connecting') {
@@ -589,6 +624,13 @@ const whatsappService = {
               '--disable-accelerated-2d-canvas',
               '--no-first-run',
               '--disable-gpu',
+              '--disable-extensions',
+              '--disable-default-apps',
+              '--disable-background-networking',
+              '--disable-component-update',
+              '--disable-sync',
+              '--mute-audio',
+              '--no-default-browser-check',
             ],
           },
         });
@@ -599,6 +641,7 @@ const whatsappService = {
           // Após 5 QR Codes sem escanear, para a sessão para não vazar memória
           if (qrCount > 5) {
             console.warn(`⚠️ [${sessionLabel}] Limite de QR Codes atingido (${qrCount}). Encerrando sessão para evitar consumo de memória.`);
+            markAuthRequired(session, sessionLabel, 'QR Code não foi lido');
             session.status = 'disconnected';
             session.qrCode = null;
             clearConnectingState(session);
@@ -623,6 +666,7 @@ const whatsappService = {
           session.status = 'connected';
           session.qrCode = null;
           session.readyAt = Date.now();
+          session.authRequired = false;
           clearConnectingState(session);
 
           if (client.pupPage) {
@@ -651,6 +695,7 @@ const whatsappService = {
 
         client.on('auth_failure', (msg) => {
           console.error(`❌ [${sessionLabel}] Falha na autenticação:`, msg);
+          markAuthRequired(session, sessionLabel, 'Falha na autenticação');
           session.status = 'qr_ready';
           session.client = null;
           clearConnectingState(session);
@@ -670,7 +715,13 @@ const whatsappService = {
           session.status = 'disconnected';
           session.qrCode = null;
 
-          if (!session.manualDisconnect) {
+          // Aparelho desconectado pelo celular: só volta com um novo QR Code.
+          if (['LOGOUT', 'UNPAIRED', 'UNPAIRED_IDLE'].includes(String(reason))) {
+            markAuthRequired(session, sessionLabel, `Sessão encerrada pelo WhatsApp (${reason})`);
+            return;
+          }
+
+          if (!session.manualDisconnect && !session.authRequired && !session.recycling) {
             clearReconnectTimer(session);
             session.reconnectTimer = setTimeout(() => {
               session.reconnectTimer = null;
@@ -732,9 +783,10 @@ const whatsappService = {
       }
     }
 
-    // Não resetar a sessão se já está aguardando scan do QR Code — deixar o QR estável
-    if (isQrAuthenticationPending(session)) {
-      throw new Error('WhatsApp exige nova autenticação por QR Code');
+    // Não resetar a sessão se já está aguardando scan do QR Code — deixar o QR estável.
+    // Nem reabrir o Chrome se a sessão perdeu a autenticação (evita loop de QR a cada envio).
+    if (isQrAuthenticationPending(session) || session.authRequired) {
+      throw new Error(AUTH_REQUIRED_MESSAGE);
     }
 
     await this.recoverSession(userId, dedicatedWhatsApp, reason);
@@ -748,6 +800,10 @@ const whatsappService = {
 
     if (session.recoveryPromise) {
       return session.recoveryPromise;
+    }
+
+    if (session.authRequired) {
+      throw new Error(AUTH_REQUIRED_MESSAGE);
     }
 
     session.recoveryPromise = (async () => {
@@ -786,6 +842,7 @@ const whatsappService = {
   async getGroups(userId, dedicatedWhatsApp) {
     const sessionId = await resolveSessionId(userId, dedicatedWhatsApp);
     const session = getSession(sessionId);
+    markActivity(sessionId);
     let client = await this.ensureConnected(userId, dedicatedWhatsApp, 'listagem de grupos');
 
     // Aguarda 20s após o ready para os stores internos do WhatsApp carregarem
@@ -849,6 +906,7 @@ const whatsappService = {
   },
 
   async sendText(userId, groupId, text) {
+    markActivity(await resolveSessionId(userId));
     let client = await this.ensureConnected(userId, undefined, `envio de texto para ${groupId}`);
 
     try {
@@ -868,6 +926,7 @@ const whatsappService = {
   },
 
   async sendImage(userId, groupId, imageUrl, caption) {
+    markActivity(await resolveSessionId(userId));
     let client = await this.ensureConnected(userId, undefined, `envio de imagem para ${groupId}`);
     const media = await MessageMedia.fromUrl(imageUrl, { unsafeMime: true });
 
@@ -888,6 +947,7 @@ const whatsappService = {
   },
 
   async postStatus(userId, { imageUrl, caption, text }) {
+    markActivity(await resolveSessionId(userId));
     const STATUS_JID = 'status@broadcast';
     let client = await this.ensureConnected(userId, undefined, 'publicação no status');
 
@@ -954,6 +1014,37 @@ const whatsappService = {
     }
   },
 
+  /** Reinicia o Chrome das sessões conectadas há muito tempo e ociosas (mantém o login). */
+  async recycleIdleSessions() {
+    for (const [sessionId, session] of sessions.entries()) {
+      const sessionLabel = getSessionLabel(sessionId);
+      const connectedFor = session.readyAt ? Date.now() - session.readyAt : 0;
+      const idleFor = Date.now() - (session.lastActivityAt || 0);
+      if (
+        session.status !== 'connected' ||
+        !session.client ||
+        session.recoveryPromise ||
+        session.recycling ||
+        connectedFor < WA_RECYCLE_AFTER_MS ||
+        idleFor < WA_RECYCLE_IDLE_MS
+      ) {
+        continue;
+      }
+
+      const { userId, dedicatedWhatsApp } = getSessionContext(sessionId);
+      session.recycling = true;
+      console.log(`♻️ [${sessionLabel}] Reciclando o navegador após ${Math.round(connectedFor / 3600000)}h conectado (libera memória, mantém o login).`);
+      try {
+        await this.recoverSession(userId, dedicatedWhatsApp, 'reciclagem preventiva de memória');
+        console.log(`♻️ [${sessionLabel}] Navegador reciclado.`);
+      } catch (error) {
+        console.warn(`⚠️ [${sessionLabel}] Reciclagem não concluída: ${error.message}`);
+      } finally {
+        session.recycling = false;
+      }
+    }
+  },
+
   getAllSessions() {
     return Array.from(sessions.entries()).map(([sessionId, session]) => ({
       userId: sessionId,
@@ -963,5 +1054,14 @@ const whatsappService = {
 };
 
 registerProcessGuards();
+
+if (WA_RECYCLE_AFTER_MS > 0) {
+  const recycleTimer = setInterval(() => {
+    whatsappService.recycleIdleSessions().catch((error) => {
+      console.error('❌ Erro na reciclagem de sessões:', error.message);
+    });
+  }, WA_RECYCLE_CHECK_MS);
+  recycleTimer.unref();
+}
 
 module.exports = whatsappService;

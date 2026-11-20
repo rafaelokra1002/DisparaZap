@@ -28,6 +28,11 @@ services:
     build:
       context: ./backend
     restart: unless-stopped
+    # Teto de memória: o Chrome do WhatsApp Web vaza memória com o tempo. Com a
+    # reciclagem a cada 4h o uso fica bem abaixo disso; o limite só protege os
+    # outros sistemas da VPS. Se for atingido, o container reinicia sozinho e as
+    # sessões voltam sem QR Code (login salvo no volume wa-tokens).
+    mem_limit: 2560m
     depends_on:
       db:
         condition: service_healthy
