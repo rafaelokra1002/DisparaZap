@@ -2,7 +2,8 @@
 
 import { useEffect, useState } from 'react';
 import { api } from '@/lib/api';
-import { CheckCircle2, Circle, ChevronRight, Lightbulb, X, GraduationCap } from 'lucide-react';
+import { CheckCircle2, Circle, ChevronRight, Lightbulb, X, GraduationCap, MessageCircle } from 'lucide-react';
+import { getSupportWhatsAppUrl } from '@/lib/support';
 
 const HIDDEN_KEY = 'disparazap_tutorial_hidden';
 
@@ -43,6 +44,11 @@ export default function GettingStarted({ totalSends, totalClicks, canManageWhats
   const [hasAd, setHasAd] = useState(false);
   const [whatsConnected, setWhatsConnected] = useState(false);
   const [ready, setReady] = useState(false);
+  const [supportUrl, setSupportUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    setSupportUrl(getSupportWhatsAppUrl());
+  }, []);
 
   useEffect(() => {
     setHidden(readHidden());
@@ -110,7 +116,17 @@ export default function GettingStarted({ totalSends, totalClicks, canManageWhats
 
   if (hidden) {
     return (
-      <div className="mb-4 flex justify-end">
+      <div className="mb-4 flex flex-wrap justify-end gap-4">
+        {supportUrl && (
+          <a
+            href={supportUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1.5 text-sm font-medium text-emerald-700 hover:text-emerald-800"
+          >
+            <MessageCircle className="h-4 w-4" /> Dúvidas? Chame no WhatsApp
+          </a>
+        )}
         <button
           onClick={() => { writeHidden(false); setHidden(false); }}
           className="inline-flex items-center gap-1.5 text-sm font-medium text-emerald-700 hover:text-emerald-800"
@@ -200,6 +216,24 @@ export default function GettingStarted({ totalSends, totalClicks, canManageWhats
           </ul>
         </div>
       </div>
+
+      {supportUrl && (
+        <div className="mt-3 flex flex-col gap-3 rounded-xl border border-emerald-200 bg-emerald-50 p-4 sm:flex-row sm:items-center">
+          <MessageCircle className="hidden h-5 w-5 shrink-0 text-emerald-600 sm:block" />
+          <div className="flex-1 text-sm text-gray-700">
+            <p className="font-semibold text-gray-800">Ficou com alguma dúvida?</p>
+            <p>Chama a gente no WhatsApp que te ajudamos a configurar.</p>
+          </div>
+          <a
+            href={supportUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex shrink-0 items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700"
+          >
+            <MessageCircle className="h-4 w-4" /> Falar no WhatsApp
+          </a>
+        </div>
+      )}
     </section>
   );
 }
