@@ -1,5 +1,5 @@
 // Número do WhatsApp de suporte (só dígitos, com 55 + DDD).
-export const SUPPORT_WHATSAPP = '';
+export const SUPPORT_WHATSAPP = '5571999504584';
 
 // Link wa.me com mensagem pronta dizendo quem é o cliente.
 export function getSupportWhatsAppUrl(): string | null {
